@@ -6,6 +6,12 @@ Changelog entries should stay user-facing, concise, and written in English.
 
 ## Unreleased
 
+## v0.4.9-beta.1 - 2026-12-01
+
+- Keep thermostat and Quick timer changes local unless the smoker has confirmed an active cook on the current MQTT connection within 15 seconds. The Smoke temperature action also requires this confirmation.
+- Added a diagnostic timestamp for the last live telemetry and made Device online depend on fresh status or temperature data from the current MQTT connection.
+- Added entity-based card suggestions for Asmoke pit thermostats in the Home Assistant card picker.
+
 ## v0.4.8 - 2026-04-30
 
 - Made the included live smoker card shrink dynamically when offline live data is hidden instead of reserving space for invisible sections.

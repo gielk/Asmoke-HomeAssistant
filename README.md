@@ -43,8 +43,8 @@ For multiple smokers, select the smoker by Home Assistant device or climate enti
 
 ## Quick start
 
-1. Add this repository to HACS as a custom repository of type `integration`.
-2. Install `Asmoke Cloud` through HACS.
+1. [Open Asmoke Cloud in Home Assistant](https://my.home-assistant.io/redirect/hacs_repository/?owner=gielk&repository=Asmoke-HomeAssistant&category=integration). The link opens Marketplace on Home Assistant 2026.11 and later, or HACS on older versions.
+2. Add the custom repository if prompted, then install `Asmoke Cloud`.
 3. Restart Home Assistant.
 4. Go to `Settings -> Devices & Services -> Add Integration`.
 5. Choose `Asmoke Cloud`.

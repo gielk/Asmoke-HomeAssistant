@@ -30,6 +30,8 @@ Add the optional history cards below it:
 
 You only need to configure `device_id`, `climate`, or individual entities when
 Home Assistant cannot infer the smoker or when you have multiple Asmoke smokers.
+In Home Assistant versions with entity-based card suggestions, choose your Asmoke
+pit thermostat in the card picker to see the three cards preconfigured for that smoker.
 
 ## Cards
 

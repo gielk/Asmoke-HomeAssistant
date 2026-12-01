@@ -77,7 +77,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def handle_set_smoke_target_temp(call: ServiceCall) -> None:
         coordinator = _resolve_coordinator(hass, call)
-        await coordinator.runtime.async_publish_smoke_target_temp(call.data[ATTR_TARGET_TEMP])
+        if not await coordinator.runtime.async_publish_smoke_target_temp(
+            call.data[ATTR_TARGET_TEMP]
+        ):
+            raise ServiceValidationError(
+                "A fresh active Smoke status is required to change the target temperature"
+            )
 
     async def handle_start_cook(call: ServiceCall) -> None:
         coordinator = _resolve_coordinator(hass, call)

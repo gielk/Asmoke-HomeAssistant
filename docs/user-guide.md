@@ -9,7 +9,7 @@ This integration connects Home Assistant directly to the Asmoke cloud broker, so
 You need:
 
 - Home Assistant `2025.1.0` or newer;
-- HACS or a manual custom component installation;
+- Marketplace, HACS, or a manual custom component installation;
 - the MQTT broker credentials for your Asmoke device;
 - internet access from Home Assistant to the Asmoke broker.
 
@@ -17,13 +17,14 @@ The grill does not need to be powered on to install the integration. If the gril
 
 Important: the MQTT username and password are intentionally not stored in the public repository. Enter them during onboarding. If you do not already have those values, contact the maintainer directly for setup help.
 
-## Installation via HACS
+## Installation via Marketplace or HACS
 
-1. Open HACS in Home Assistant.
-2. Add this repository as a custom repository.
-3. Choose type `integration`.
-4. Install `Asmoke Cloud`.
-5. Restart Home Assistant.
+1. [Open Asmoke Cloud in Home Assistant](https://my.home-assistant.io/redirect/hacs_repository/?owner=gielk&repository=Asmoke-HomeAssistant&category=integration).
+2. Add the custom repository if prompted, then install `Asmoke Cloud`.
+3. Restart Home Assistant.
+
+This link opens Marketplace on Home Assistant 2026.11 and later, or HACS on
+older versions.
 
 ## Manual installation
 
@@ -153,6 +154,12 @@ In practical terms:
 - for confirmed actions you do not always need to send raw JSON;
 - for unconfirmed functionality you can still use `publish_raw_action`.
 
+Temperature, preset, and Quick timer changes are sent to the smoker only after
+it has confirmed a running cook on the current MQTT connection within the last
+15 seconds. With an idle or stale status, Home Assistant saves these edits for
+the next explicit start. During a live Quick cook, changing the temperature
+keeps the active mode and its reported target time.
+
 ## Disconnected probes
 
 On Asmoke, the value `499` for `probeATemp` or `probeBTemp` appears to be a sentinel value for a disconnected probe.
@@ -180,7 +187,7 @@ Available services:
 
 ### set_smoke_target_temp
 
-Use this service, or the climate entity, to change the smoke target temperature. In Home Assistant you pass the field `target_temp`; the integration maps that internally to the confirmed vendor command.
+Use this service to change the target temperature of a confirmed active Smoke cook. The action reports an error if the Smoke status is stale or a different cook mode is active. The climate entity can also save a target locally for the next cook.
 
 Required:
 
@@ -423,6 +430,16 @@ When the grill is off:
 - temperature entities can become unavailable or keep older values until new messages arrive.
 
 This is normal behavior in this architecture, because the integration expects push updates from the device.
+
+`Device online` turns on when the smoker sends fresh status or temperature data
+on the current broker connection. It turns off when the offline timeout expires
+or the broker disconnects. Broker-retained messages and command results do not
+refresh it.
+
+Enable the optional `Last live telemetry` diagnostic entity on the device page
+to see when Home Assistant last received live status or temperature data since
+the integration started. The disabled default avoids recording a state for every
+live update. The timestamp remains visible during broker outages once received.
 
 ## Troubleshooting
 

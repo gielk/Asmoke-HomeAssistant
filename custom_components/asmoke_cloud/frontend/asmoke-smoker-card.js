@@ -1,4 +1,4 @@
-const ASMOKE_SMOKER_CARD_VERSION = "0.4.2";
+const ASMOKE_SMOKER_CARD_VERSION = "0.4.9-beta.1";
 const ASMOKE_SMOKER_CARD_TAG = "asmoke-smoker-card";
 const ASMOKE_SMOKER_CARD_EDITOR_TAG = "asmoke-smoker-card-editor";
 const ASMOKE_HISTORY_CARD_TAG = "asmoke-smoker-history-card";
@@ -217,6 +217,16 @@ const findAsmokeClimateCandidates = (hass) =>
   Object.keys(hass?.states ?? {}).filter((entityId) =>
     entityMatchesDefinition(hass, entityId, "climate"),
   );
+
+const suggestForAsmokeClimate = (cardType) => (hass, entityId) => {
+  if (
+    entityDomain(entityId) !== "climate" ||
+    registryEntry(hass, entityId)?.platform !== "asmoke_cloud"
+  ) {
+    return null;
+  }
+  return { config: { type: `custom:${cardType}`, climate: entityId } };
+};
 
 const resolveAsmokeClimate = (hass, config) => {
   if (config.climate) {
@@ -3037,6 +3047,7 @@ if (!window.customCards.some((card) => card.type === ASMOKE_SMOKER_CARD_TAG)) {
     type: ASMOKE_SMOKER_CARD_TAG,
     name: "Asmoke Smoker Card",
     description: "Mushroom-style controls and telemetry for Asmoke smokers.",
+    getEntitySuggestion: suggestForAsmokeClimate(ASMOKE_SMOKER_CARD_TAG),
   });
 }
 if (!window.customCards.some((card) => card.type === ASMOKE_HISTORY_CARD_TAG)) {
@@ -3044,6 +3055,7 @@ if (!window.customCards.some((card) => card.type === ASMOKE_HISTORY_CARD_TAG)) {
     type: ASMOKE_HISTORY_CARD_TAG,
     name: "Asmoke Temperature History",
     description: "BBQ-style temperature history for Asmoke grill and probe sensors.",
+    getEntitySuggestion: suggestForAsmokeClimate(ASMOKE_HISTORY_CARD_TAG),
   });
 }
 if (!window.customCards.some((card) => card.type === ASMOKE_SESSION_CARD_TAG)) {
@@ -3051,6 +3063,7 @@ if (!window.customCards.some((card) => card.type === ASMOKE_SESSION_CARD_TAG)) {
     type: ASMOKE_SESSION_CARD_TAG,
     name: "Asmoke Cook Sessions",
     description: "Cook runtime and session history for Asmoke smokers.",
+    getEntitySuggestion: suggestForAsmokeClimate(ASMOKE_SESSION_CARD_TAG),
   });
 }
 

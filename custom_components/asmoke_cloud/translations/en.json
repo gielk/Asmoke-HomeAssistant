@@ -199,6 +199,9 @@
       },
       "last_result_message": {
         "name": "Last result message"
+      },
+      "last_telemetry_at": {
+        "name": "Last live telemetry"
       }
     },
     "binary_sensor": {

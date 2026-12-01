@@ -7,9 +7,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import import_module
 from json import JSONDecodeError
+from time import monotonic as _monotonic
+from math import isfinite
 from typing import Any
 
 from homeassistant.const import (
@@ -28,6 +31,7 @@ from .const import (
     CONF_DEBUG_LOGGING,
     CONF_KEEPALIVE,
     CONF_OFFLINE_TIMEOUT,
+    COOK_STATUS_MAX_AGE,
     DEFAULT_KEEPALIVE,
     DEFAULT_OFFLINE_TIMEOUT,
     INACTIVE_STATUS_VALUES,
@@ -84,6 +88,9 @@ def _normalize_bool(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
 
+    if isinstance(value, float) and not isfinite(value):
+        return None
+
     if isinstance(value, (int, float)):
         return value != 0
 
@@ -106,20 +113,13 @@ def _normalize_string(value: Any) -> str | None:
 
 
 def _normalize_int(value: Any) -> int | None:
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return None
 
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-
-
-def _normalize_probe_temp(value: Any) -> int | None:
-    normalized = _normalize_int(value)
-    if normalized == 499:
-        return None
-    return normalized
 
 
 def _derive_cook_active(status: str | None) -> bool | None:
@@ -261,6 +261,15 @@ def _validate_broker_connection(config: dict[str, Any]) -> None:
         raise AsmokeConnectionError(f"Broker disconnected with rc={result['error']}")
 
 
+@dataclass(frozen=True, slots=True)
+class AsmokeActiveCook:
+    """An active cook confirmed by a live status message."""
+
+    received_at: float
+    mode: str | None
+    target_time: int | None
+
+
 class AsmokeMqttRuntime:
     """Handle vendor MQTT connectivity and local device state."""
 
@@ -288,6 +297,10 @@ class AsmokeMqttRuntime:
 
         self._client: Any | None = None
         self._started = False
+        self._telemetry_since_connect = False
+        self._active_cook: AsmokeActiveCook | None = None
+        self._stop_requested = False
+        self._cook_command_lock = asyncio.Lock()
         self._update_callback: Callable[[dict[str, Any]], None] | None = None
         self._state: dict[str, Any] = {
             "device_id": self.device_id,
@@ -297,6 +310,7 @@ class AsmokeMqttRuntime:
             "last_error": None,
             "last_message_at": None,
             "last_message_topic": None,
+            "last_telemetry_at": None,
             "message_count": 0,
             "messages_by_topic": {},
             "client_id": self.client_id,
@@ -325,6 +339,19 @@ class AsmokeMqttRuntime:
 
     def set_update_callback(self, callback: Callable[[dict[str, Any]], None]) -> None:
         self._update_callback = callback
+
+    @property
+    def active_cook(self) -> AsmokeActiveCook | None:
+        """Return the active cook only while the device's confirmation is fresh."""
+        cook = self._active_cook
+        if (
+            cook is not None
+            and self._state["broker_connected"]
+            and not self._stop_requested
+            and _monotonic() - cook.received_at <= min(COOK_STATUS_MAX_AGE, self.offline_timeout)
+        ):
+            return cook
+        return None
 
     def _subscription_topics(self) -> list[str]:
         return [
@@ -367,8 +394,7 @@ class AsmokeMqttRuntime:
         await asyncio.to_thread(client.disconnect)
         await asyncio.to_thread(client.loop_stop)
 
-        self._state["broker_connected"] = False
-        self._push_update()
+        self._handle_disconnect(0)
 
     async def async_publish_action(
         self,
@@ -389,17 +415,49 @@ class AsmokeMqttRuntime:
         probe_temp: int | None = None,
         ingredient_category: str | None = None,
         k_value: str | None = None,
-    ) -> None:
+        *,
+        live_update: bool = False,
+        expected_mode: str | None = None,
+    ) -> bool:
         normalized_mode = str(mode).strip().lower()
+        async with self._cook_command_lock:
+            if live_update:
+                cook = self.active_cook
+                if cook is None or (expected_mode is not None and cook.mode != expected_mode):
+                    return False
+                if normalized_mode == cook.mode == "quick":
+                    target_time = cook.target_time
+                    if target_time is None:
+                        return False
+                if normalized_mode != cook.mode:
+                    self._active_cook = None
+            else:
+                self._active_cook = None
 
-        if normalized_mode == "smoke":
+            await self._async_publish_cook_start(
+                normalized_mode, target_temp, target_time, probe_temp, ingredient_category, k_value
+            )
+            if not live_update:
+                self._stop_requested = False
+            return True
+
+    async def _async_publish_cook_start(
+        self,
+        mode: str,
+        target_temp: int,
+        target_time: int | None,
+        probe_temp: int | None,
+        ingredient_category: str | None,
+        k_value: str | None,
+    ) -> None:
+        if mode == "smoke":
             await self.async_publish_action(
                 "Smoke",
                 {"targetTemp": int(target_temp)},
             )
             return
 
-        if normalized_mode == "quick":
+        if mode == "quick":
             if target_time is None:
                 raise ValueError("target_time is required for quick mode")
 
@@ -412,7 +470,7 @@ class AsmokeMqttRuntime:
             )
             return
 
-        if normalized_mode == "roast":
+        if mode == "roast":
             if target_time is None:
                 raise ValueError("target_time is required for roast mode")
             if probe_temp is None:
@@ -437,13 +495,23 @@ class AsmokeMqttRuntime:
         raise ValueError(f"Unsupported cook mode: {mode}")
 
     async def async_publish_stop(self) -> None:
-        await self.async_publish_action("Stop")
+        async with self._cook_command_lock:
+            self._stop_requested = True
+            self._active_cook = None
+            await self.async_publish_action("Stop")
 
-    async def async_publish_smoke_target_temp(self, target_temp: int) -> None:
-        await self.async_publish_cook_start("smoke", target_temp)
+    async def async_publish_smoke_target_temp(self, target_temp: int) -> bool:
+        return await self.async_publish_cook_start(
+            "smoke", target_temp, live_update=True, expected_mode="smoke"
+        )
 
-    async def async_publish_quick_target_time(self, target_time: int) -> None:
-        await self.async_publish_action("Quick", {"targetTime": int(target_time)})
+    async def async_publish_quick_target_time(self, target_time: int) -> bool:
+        async with self._cook_command_lock:
+            cook = self.active_cook
+            if cook is None or cook.mode != "quick":
+                return False
+            await self.async_publish_action("Quick", {"targetTime": int(target_time)})
+            return True
 
     async def async_publish_json(self, topic: str, payload: Mapping[str, Any]) -> None:
         if self._client is None:
@@ -457,21 +525,24 @@ class AsmokeMqttRuntime:
 
     def snapshot(self) -> dict[str, Any]:
         snapshot = deepcopy(self._state)
-        last_message_at: datetime | None = snapshot["last_message_at"]
+        last_telemetry_at: datetime | None = snapshot["last_telemetry_at"]
         snapshot["subscribed_topics"] = self._subscription_topics()
         snapshot["offline_timeout"] = self.offline_timeout
         snapshot["broker_host"] = self.host
         snapshot["broker_port"] = self.port
         snapshot["device_online"] = bool(
-            last_message_at
-            and (_utcnow() - last_message_at).total_seconds() <= self.offline_timeout
+            snapshot["broker_connected"]
+            and self._telemetry_since_connect
+            and last_telemetry_at
+            and (_utcnow() - last_telemetry_at).total_seconds() <= self.offline_timeout
         )
         return snapshot
 
     def diagnostics_snapshot(self) -> dict[str, Any]:
         snapshot = self.snapshot()
-        if snapshot["last_message_at"] is not None:
-            snapshot["last_message_at"] = snapshot["last_message_at"].isoformat()
+        for key in ("last_message_at", "last_telemetry_at"):
+            if snapshot[key] is not None:
+                snapshot[key] = snapshot[key].isoformat()
         return snapshot
 
     def _push_update(self) -> None:
@@ -507,9 +578,12 @@ class AsmokeMqttRuntime:
             self._handle_message,
             message.topic,
             bytes(message.payload),
+            message.retain,
         )
 
     def _handle_connect(self, rc: int) -> None:
+        self._telemetry_since_connect = False
+        self._active_cook = None
         self._state["broker_connected"] = rc == 0
         self._state["last_error"] = None if rc == 0 else f"mqtt_rc_{rc}"
 
@@ -520,82 +594,133 @@ class AsmokeMqttRuntime:
         self._push_update()
 
     def _handle_disconnect(self, rc: int) -> None:
+        self._telemetry_since_connect = False
+        self._active_cook = None
         self._state["broker_connected"] = False
         if rc != 0:
             self._state["last_error"] = f"disconnect_rc_{rc}"
         self._push_update()
 
-    def _handle_message(self, topic: str, payload: bytes) -> None:
+    def _handle_message(
+        self, topic: str, payload: bytes, retained: bool = False
+    ) -> None:
         decoded_payload = self._decode_payload(payload)
 
         if self.debug_logging:
             _LOGGER.debug("Received Asmoke MQTT message on %s: %s", topic, decoded_payload)
 
-        self._state["last_message_at"] = _utcnow()
+        received_at = _utcnow()
+        self._state["last_message_at"] = received_at
         self._state["last_message_topic"] = topic
         self._state["message_count"] += 1
         self._state["messages_by_topic"][topic] = (
             self._state["messages_by_topic"].get(topic, 0) + 1
         )
 
+        live = not retained and self._state["broker_connected"]
+        telemetry = False
         if topic == status_topic(self.device_id):
-            self._apply_status_payload(decoded_payload)
+            telemetry = self._apply_status_payload(decoded_payload)
+            if telemetry and live:
+                self._update_active_cook()
         elif topic == temperatures_topic(self.device_id):
-            self._apply_temperatures_payload(decoded_payload)
+            telemetry = self._apply_temperatures_payload(decoded_payload)
         elif topic == result_topic(self.device_id):
             self._apply_result_payload(decoded_payload)
 
+        if telemetry and live:
+            self._state["last_telemetry_at"] = received_at
+            self._telemetry_since_connect = True
+
         self._push_update()
+
+    def _update_active_cook(self) -> None:
+        active = self._state["cook_active"]
+        if active is False:
+            self._stop_requested = False
+        if active is not True or self._stop_requested:
+            self._active_cook = None
+            return
+
+        mode = _normalize_string(self._state["mode"])
+        self._active_cook = AsmokeActiveCook(
+            _monotonic(), mode.lower() if mode else None, self._state["target_time"]
+        )
 
     def _decode_payload(self, payload: bytes) -> Any:
         return _decode_raw_payload(payload)
 
-    def _apply_status_payload(self, payload: Any) -> None:
+    def _apply_status_payload(self, payload: Any) -> bool:
         if not isinstance(payload, dict):
-            return
+            return False
 
         grill = payload.get("grill") if isinstance(payload.get("grill"), dict) else {}
         firmware_version = _extract_firmware_version(payload)
         grill_type = _extract_grill_type(payload)
+        raw_status = payload.get("status")
+        mode = payload.get("mode")
 
-        self._state["status_payload"] = payload
+        ignition = _normalize_bool(payload.get("ignitionStatus"))
+        if ignition is None:
+            ignition = _normalize_bool(raw_status)
+
+        values = {
+            "battery_level": _normalize_int(payload.get("batteryLevel")),
+            "roast_progress": _normalize_int(payload.get("roastProgress")),
+            "target_temp": _normalize_int(
+                payload.get("targetTemp", grill.get("targetTemp"))
+            ),
+            "target_time": _normalize_int(
+                payload.get("targetTime", grill.get("targetTime"))
+            ),
+            "wifi_connected": _normalize_bool(payload.get("wifiStatus")),
+            "ignition_status": ignition,
+        }
+
+        has_temperatures = self._apply_temperatures_payload(payload.get("temperatures"))
+        has_status_text = any(
+            isinstance(value, str) and value.strip() for value in (raw_status, mode)
+        )
+        has_telemetry = has_temperatures or has_status_text or any(
+            value is not None for value in values.values()
+        )
+        if has_telemetry or grill_type is not None or firmware_version is not None:
+            self._state["status_payload"] = payload
         if grill_type is not None:
             self._state["grill_type"] = grill_type
         if firmware_version is not None:
             self._state["firmware_version"] = firmware_version
-        self._state["battery_level"] = _normalize_int(payload.get("batteryLevel"))
-        self._state["roast_progress"] = _normalize_int(payload.get("roastProgress"))
-        normalized_status = _normalize_string(payload.get("status"))
-        self._state["status"] = normalized_status
-        self._state["cook_active"] = _derive_cook_active(normalized_status)
-        self._state["target_temp"] = _normalize_int(
-            payload.get("targetTemp", grill.get("targetTemp"))
-        )
-        self._state["target_time"] = _normalize_int(
-            payload.get("targetTime", grill.get("targetTime"))
-        )
-        self._state["mode"] = payload.get("mode")
-        self._state["wifi_status"] = payload.get("wifiStatus")
-        self._state["wifi_connected"] = _normalize_bool(payload.get("wifiStatus"))
+        if has_telemetry:
+            normalized_status = _normalize_string(raw_status)
+            self._state.update(
+                values,
+                status=normalized_status,
+                cook_active=_derive_cook_active(normalized_status),
+                mode=mode,
+                wifi_status=payload.get("wifiStatus"),
+            )
+        return has_telemetry
 
-        ignition = _normalize_bool(payload.get("ignitionStatus"))
-        if ignition is None:
-            ignition = _normalize_bool(payload.get("status"))
-        self._state["ignition_status"] = ignition
-
-        temperatures = payload.get("temperatures")
-        if isinstance(temperatures, dict):
-            self._apply_temperatures_payload(temperatures)
-
-    def _apply_temperatures_payload(self, payload: Any) -> None:
+    def _apply_temperatures_payload(self, payload: Any) -> bool:
         if not isinstance(payload, dict):
-            return
+            return False
+
+        grill_temp_1 = _normalize_int(payload.get("grillTemp1"))
+        grill_temp_2 = _normalize_int(payload.get("grillTemp2"))
+        probe_a_temp = _normalize_int(payload.get("probeATemp"))
+        probe_b_temp = _normalize_int(payload.get("probeBTemp"))
+        if all(
+            value is None
+            for value in (grill_temp_1, grill_temp_2, probe_a_temp, probe_b_temp)
+        ):
+            return False
 
         self._state["temperatures_payload"] = payload
-        self._state["grill_temp_1"] = _normalize_int(payload.get("grillTemp1"))
-        self._state["grill_temp_2"] = _normalize_int(payload.get("grillTemp2"))
-        self._state["probe_a_temp"] = _normalize_probe_temp(payload.get("probeATemp"))
-        self._state["probe_b_temp"] = _normalize_probe_temp(payload.get("probeBTemp"))
+        self._state["grill_temp_1"] = grill_temp_1
+        self._state["grill_temp_2"] = grill_temp_2
+        self._state["probe_a_temp"] = None if probe_a_temp == 499 else probe_a_temp
+        self._state["probe_b_temp"] = None if probe_b_temp == 499 else probe_b_temp
+        return True
 
     def _apply_result_payload(self, payload: Any) -> None:
         self._state["result_payload"] = payload if isinstance(payload, dict) else {"raw": payload}

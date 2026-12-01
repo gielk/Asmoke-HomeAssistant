@@ -81,8 +81,7 @@ class AsmokeQuickTargetTimeNumber(AsmokeQuickSettingNumber):
         self._attr_native_value = native_value
         self._apply_value(native_value)
 
-        if self._is_active_quick_cook():
-            await self.coordinator.runtime.async_publish_quick_target_time(native_value)
+        if await self.coordinator.runtime.async_publish_quick_target_time(native_value):
             updated = dict(self.coordinator.data or {})
             updated["target_time"] = native_value
             self.coordinator.async_set_updated_data(updated)
@@ -102,13 +101,5 @@ class AsmokeQuickTargetTimeNumber(AsmokeQuickSettingNumber):
         return int(runtime_target_time)
 
     def _is_active_quick_cook(self) -> bool:
-        data = self.coordinator.data or {}
-        mode = data.get("mode")
-        if mode is None or str(mode).strip().upper() != "QUICK":
-            return False
-
-        cook_active = data.get("cook_active")
-        if cook_active is False:
-            return False
-
-        return cook_active is True or bool(data.get("ignition_status"))
+        cook = self.coordinator.runtime.active_cook
+        return cook is not None and cook.mode == "quick"

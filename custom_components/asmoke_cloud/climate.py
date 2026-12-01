@@ -77,7 +77,7 @@ class AsmokePitClimate(RestoreEntity, AsmokeCoordinatorEntity, ClimateEntity):
     @property
     def target_temperature(self) -> int:
         reported_target = (self.coordinator.data or {}).get("target_temp")
-        if self.hvac_mode == HVACMode.HEAT and reported_target is not None:
+        if self.coordinator.runtime.active_cook is not None and reported_target is not None:
             return int(reported_target)
         return int(self.coordinator.cook_settings.target_temp)
 
@@ -105,9 +105,9 @@ class AsmokePitClimate(RestoreEntity, AsmokeCoordinatorEntity, ClimateEntity):
 
     @property
     def preset_mode(self) -> str:
-        reported_mode = self._reported_mode().lower()
-        if reported_mode in CLIMATE_PRESET_MODES:
-            return reported_mode
+        cook = self.coordinator.runtime.active_cook
+        if cook is not None and cook.mode in CLIMATE_PRESET_MODES:
+            return cook.mode
         return self.coordinator.cook_settings.mode
 
     @property
@@ -145,8 +145,7 @@ class AsmokePitClimate(RestoreEntity, AsmokeCoordinatorEntity, ClimateEntity):
             raise ValueError(f"Unsupported preset mode: {preset_mode}")
 
         self.coordinator.cook_settings.mode = preset_mode
-        if self.hvac_mode == HVACMode.HEAT:
-            await self._async_start_selected_mode()
+        if await self._async_start_selected_mode(live_update=True):
             return
 
         self.async_write_ha_state()
@@ -156,27 +155,34 @@ class AsmokePitClimate(RestoreEntity, AsmokeCoordinatorEntity, ClimateEntity):
             return
 
         self.coordinator.cook_settings.target_temp = int(kwargs[ATTR_TEMPERATURE])
-        if self.hvac_mode == HVACMode.HEAT:
-            await self._async_start_selected_mode()
+        cook = self.coordinator.runtime.active_cook
+        if (
+            cook is not None
+            and cook.mode in CLIMATE_PRESET_MODES
+            and await self._async_start_selected_mode(
+                live_update=True, expected_mode=cook.mode
+            )
+        ):
             return
 
         self.async_write_ha_state()
 
-    async def _async_start_selected_mode(self) -> None:
-        selected_mode = self.coordinator.cook_settings.mode
+    async def _async_start_selected_mode(
+        self, *, live_update: bool = False, expected_mode: str | None = None
+    ) -> bool:
+        selected_mode = expected_mode or self.coordinator.cook_settings.mode
         target_temp = self.coordinator.cook_settings.target_temp
-
+        args = (selected_mode, target_temp)
         if selected_mode == "quick":
-            await self.coordinator.runtime.async_publish_cook_start(
-                "quick",
-                target_temp,
-                self.coordinator.cook_settings.target_time,
-            )
+            args = (*args, self.coordinator.cook_settings.target_time)
+
+        if live_update:
+            if not await self.coordinator.runtime.async_publish_cook_start(
+                *args, live_update=True, expected_mode=expected_mode
+            ):
+                return False
         else:
-            await self.coordinator.runtime.async_publish_cook_start(
-                "smoke",
-                target_temp,
-            )
+            await self.coordinator.runtime.async_publish_cook_start(*args)
 
         self._push_optimistic_state(
             mode=selected_mode.upper(),
@@ -184,6 +190,7 @@ class AsmokePitClimate(RestoreEntity, AsmokeCoordinatorEntity, ClimateEntity):
             cook_active=True,
             target_temp=target_temp,
         )
+        return True
 
     def _push_optimistic_state(self, **changes) -> None:
         updated = dict(self.coordinator.data or {})

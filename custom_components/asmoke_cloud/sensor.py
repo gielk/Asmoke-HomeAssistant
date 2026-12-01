@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -16,7 +16,7 @@ from .entity import AsmokeCoordinatorEntity
 @dataclass(frozen=True, kw_only=True)
 class AsmokeSensorDescription(SensorEntityDescription):
     value_key: str
-    always_available: bool = False
+    requires_broker: bool = True
 
 
 SENSOR_DESCRIPTIONS: tuple[AsmokeSensorDescription, ...] = (
@@ -83,6 +83,15 @@ SENSOR_DESCRIPTIONS: tuple[AsmokeSensorDescription, ...] = (
         translation_key="last_result_message",
         value_key="last_result_message",
     ),
+    AsmokeSensorDescription(
+        key="last_telemetry_at",
+        translation_key="last_telemetry_at",
+        value_key="last_telemetry_at",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        requires_broker=False,
+    ),
 )
 
 
@@ -116,9 +125,7 @@ class AsmokeSensorEntity(AsmokeCoordinatorEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        value = self.native_value
-        if self.entity_description.always_available:
-            return super().available
-        return bool(
-            self.coordinator.data.get("broker_connected") and value is not None
+        return self.native_value is not None and (
+            not self.entity_description.requires_broker
+            or bool(self.coordinator.data.get("broker_connected"))
         )

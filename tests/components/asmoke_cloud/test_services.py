@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from homeassistant.exceptions import ServiceValidationError
 
+from custom_components.asmoke_cloud import mqtt
 from custom_components.asmoke_cloud.const import (
     ATTR_INGREDIENT_CATEGORY,
     ATTR_K_VALUE,
@@ -18,6 +20,7 @@ from custom_components.asmoke_cloud.const import (
     SERVICE_START_COOK,
     SERVICE_STOP_COOK,
     SERVICE_SET_SMOKE_TARGET_TEMP,
+    status_topic,
 )
 from custom_components.asmoke_cloud.mqtt import AsmokeMqttRuntime, _mqtt_module
 
@@ -42,13 +45,32 @@ async def test_publish_raw_action_service(hass, mock_entry, bypass_runtime_start
     )
 
 
-async def test_set_target_temp_service(hass, mock_entry, bypass_runtime_start) -> None:
+async def test_set_target_temp_service_requires_fresh_smoke_cook(
+    hass, mock_entry, bypass_runtime_start, monkeypatch
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(mqtt, "_monotonic", lambda: now[0])
     mock_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(mock_entry.entry_id)
     await hass.async_block_till_done()
 
     coordinator = hass.data[DOMAIN][mock_entry.entry_id]
-    coordinator.runtime.async_publish_smoke_target_temp = AsyncMock()
+    runtime = coordinator.runtime
+    runtime.async_publish_action = AsyncMock()
+
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SET_SMOKE_TARGET_TEMP,
+            {ATTR_TARGET_TEMP: 125},
+            blocking=True,
+        )
+
+    runtime._handle_connect(0)
+    runtime._handle_message(
+        status_topic(runtime.device_id),
+        b'{"status":"running","mode":"SMOKE"}',
+    )
 
     await hass.services.async_call(
         DOMAIN,
@@ -57,7 +79,46 @@ async def test_set_target_temp_service(hass, mock_entry, bypass_runtime_start) -
         blocking=True,
     )
 
-    coordinator.runtime.async_publish_smoke_target_temp.assert_awaited_once_with(125)
+    runtime.async_publish_action.assert_awaited_once_with(
+        "Smoke", {"targetTemp": 125}
+    )
+
+    now[0] += 16
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SET_SMOKE_TARGET_TEMP,
+            {ATTR_TARGET_TEMP: 130},
+            blocking=True,
+        )
+    runtime.async_publish_action.assert_awaited_once()
+
+
+async def test_set_target_temp_service_rejects_fresh_non_smoke_cook(
+    hass, mock_entry, bypass_runtime_start, monkeypatch
+) -> None:
+    monkeypatch.setattr(mqtt, "_monotonic", lambda: 100.0)
+    mock_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(mock_entry.entry_id)
+    await hass.async_block_till_done()
+
+    runtime = hass.data[DOMAIN][mock_entry.entry_id].runtime
+    runtime.async_publish_action = AsyncMock()
+    runtime._handle_connect(0)
+    runtime._handle_message(
+        status_topic(runtime.device_id),
+        b'{"status":"running","mode":"QUICK"}',
+    )
+
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SET_SMOKE_TARGET_TEMP,
+            {ATTR_TARGET_TEMP: 125},
+            blocking=True,
+        )
+
+    runtime.async_publish_action.assert_not_awaited()
 
 
 async def test_start_cook_service_smoke(hass, mock_entry, bypass_runtime_start) -> None:
@@ -187,15 +248,100 @@ async def test_stop_cook_service(hass, mock_entry, bypass_runtime_start) -> None
     coordinator.runtime.async_publish_stop.assert_awaited_once_with()
 
 
-async def test_runtime_smoke_target_temp_uses_vendor_payload_key(hass, mock_entry) -> None:
+async def test_runtime_smoke_target_temp_uses_vendor_payload_key(
+    hass, mock_entry, monkeypatch
+) -> None:
+    monkeypatch.setattr(mqtt, "_monotonic", lambda: 100.0)
     runtime = AsmokeMqttRuntime(hass, mock_entry.entry_id, mock_entry.data, mock_entry.options)
     runtime.async_publish_action = AsyncMock()
+    runtime._handle_connect(0)
+    runtime._handle_message(
+        status_topic(runtime.device_id),
+        b'{"status":"running","mode":"SMOKE"}',
+    )
 
     await runtime.async_publish_smoke_target_temp(125)
 
     runtime.async_publish_action.assert_awaited_once_with(
         "Smoke", {"targetTemp": 125}
     )
+
+
+async def test_runtime_live_update_requires_matching_fresh_active_cook(
+    hass, mock_entry, monkeypatch
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(mqtt, "_monotonic", lambda: now[0])
+    runtime = AsmokeMqttRuntime(hass, mock_entry.entry_id, mock_entry.data, mock_entry.options)
+    runtime.async_publish_action = AsyncMock()
+
+    assert not await runtime.async_publish_cook_start(
+        "smoke", 125, live_update=True, expected_mode="smoke"
+    )
+    runtime._handle_connect(0)
+    runtime._handle_message(
+        status_topic(runtime.device_id),
+        b'{"status":"running","mode":"SMOKE"}',
+    )
+    assert runtime.active_cook.mode == "smoke"
+    assert await runtime.async_publish_cook_start(
+        "smoke", 125, live_update=True, expected_mode="smoke"
+    )
+    runtime.async_publish_action.assert_awaited_once_with(
+        "Smoke", {"targetTemp": 125}
+    )
+
+    assert not await runtime.async_publish_cook_start(
+        "quick", 125, live_update=True, expected_mode="quick"
+    )
+    now[0] += 16
+    assert runtime.active_cook is None
+    assert not await runtime.async_publish_cook_start(
+        "smoke", 125, live_update=True, expected_mode="smoke"
+    )
+    runtime.async_publish_action.assert_awaited_once()
+
+
+async def test_runtime_retained_status_does_not_authorize_live_update(
+    hass, mock_entry, monkeypatch
+) -> None:
+    monkeypatch.setattr(mqtt, "_monotonic", lambda: 100.0)
+    runtime = AsmokeMqttRuntime(hass, mock_entry.entry_id, mock_entry.data, mock_entry.options)
+    runtime.async_publish_action = AsyncMock()
+    runtime._handle_connect(0)
+    runtime._handle_message(
+        status_topic(runtime.device_id),
+        b'{"status":"running","mode":"SMOKE"}',
+        retained=True,
+    )
+
+    assert runtime.active_cook is None
+    assert not await runtime.async_publish_cook_start(
+        "smoke", 125, live_update=True, expected_mode="smoke"
+    )
+    runtime.async_publish_action.assert_not_awaited()
+
+
+async def test_runtime_stop_invalidates_live_cook_authority(
+    hass, mock_entry, monkeypatch
+) -> None:
+    monkeypatch.setattr(mqtt, "_monotonic", lambda: 100.0)
+    runtime = AsmokeMqttRuntime(hass, mock_entry.entry_id, mock_entry.data, mock_entry.options)
+    runtime.async_publish_action = AsyncMock()
+    runtime._handle_connect(0)
+    runtime._handle_message(
+        status_topic(runtime.device_id),
+        b'{"status":"running","mode":"SMOKE"}',
+    )
+    assert runtime.active_cook.mode == "smoke"
+
+    await runtime.async_publish_stop()
+
+    assert runtime.active_cook is None
+    assert not await runtime.async_publish_cook_start(
+        "smoke", 125, live_update=True, expected_mode="smoke"
+    )
+    runtime.async_publish_action.assert_awaited_once_with("Stop")
 
 
 async def test_runtime_start_quick_uses_vendor_payload_keys(hass, mock_entry) -> None:
@@ -209,15 +355,52 @@ async def test_runtime_start_quick_uses_vendor_payload_keys(hass, mock_entry) ->
     )
 
 
-async def test_runtime_quick_target_time_update_uses_vendor_payload(hass, mock_entry) -> None:
+async def test_runtime_quick_target_time_update_uses_vendor_payload(
+    hass, mock_entry, monkeypatch
+) -> None:
+    monkeypatch.setattr(mqtt, "_monotonic", lambda: 100.0)
     runtime = AsmokeMqttRuntime(hass, mock_entry.entry_id, mock_entry.data, mock_entry.options)
     runtime.async_publish_action = AsyncMock()
+    runtime._handle_connect(0)
+    runtime._handle_message(
+        status_topic(runtime.device_id),
+        b'{"status":"running","mode":"QUICK","targetTime":10}',
+    )
 
-    await runtime.async_publish_quick_target_time(71)
+    assert await runtime.async_publish_quick_target_time(71)
 
     runtime.async_publish_action.assert_awaited_once_with(
         "Quick", {"targetTime": 71}
     )
+
+
+async def test_runtime_live_update_revalidates_after_command_lock_wait(
+    hass, mock_entry, monkeypatch
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(mqtt, "_monotonic", lambda: now[0])
+    runtime = AsmokeMqttRuntime(hass, mock_entry.entry_id, mock_entry.data, mock_entry.options)
+    runtime.async_publish_action = AsyncMock()
+    runtime._handle_connect(0)
+    runtime._handle_message(
+        status_topic(runtime.device_id),
+        b'{"status":"running","mode":"SMOKE"}',
+    )
+
+    await runtime._cook_command_lock.acquire()
+    try:
+        publish_task = asyncio.create_task(
+            runtime.async_publish_cook_start(
+                "smoke", 125, live_update=True, expected_mode="smoke"
+            )
+        )
+        await asyncio.sleep(0)
+        now[0] += 16
+    finally:
+        runtime._cook_command_lock.release()
+
+    assert not await publish_task
+    runtime.async_publish_action.assert_not_awaited()
 
 
 async def test_runtime_start_roast_uses_confirmed_vendor_payload(hass, mock_entry) -> None:
